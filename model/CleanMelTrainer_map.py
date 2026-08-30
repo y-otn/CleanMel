@@ -257,13 +257,15 @@ class TrainModule(pl.LightningModule):
             Y_hat, _, X_norm = self.chunk_forward(x, x, chunk_len=self.chunk_seconds)
         else:
             Y_hat, _, X_norm = self.forward(x, x, inference=False)
-        y_hat = self.vocos(Y_hat, X_norm).clamp(min=-1, max=1)
+        # Do not clamp to [-1, 1]; write float so loud samples are not clipped.
+        y_hat = self.vocos(Y_hat, X_norm)
         # Save result
         for i in range(len(x)):
             sf.write(
                 f"{self.exp_save_path}/wav/{wavename[i].split('/')[-1]}", 
                 y_hat[i].detach().cpu().squeeze().numpy(), 
-                self.sample_rate)
+                self.sample_rate,
+                "FLOAT")
             np.save(
                 f"{self.exp_save_path}/logmel/{wavename[i].split('/')[-1].replace('.wav', '.npy')}", 
                 Y_hat[i].cpu().numpy())
