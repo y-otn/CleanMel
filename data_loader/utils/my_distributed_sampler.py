@@ -13,7 +13,12 @@ from typing import Iterator, Optional
 import torch
 from pytorch_lightning.utilities.rank_zero import rank_zero_warn
 from torch.utils.data import Dataset
-from torch.utils.data.distributed import DistributedSampler, T_co
+from torch.utils.data.distributed import DistributedSampler
+
+try:  # torch < 2.6
+    from torch.utils.data.distributed import T_co  # type: ignore
+except ImportError:  # torch >= 2.6 renamed it to a private name
+    from torch.utils.data.distributed import _T_co as T_co  # type: ignore
 
 
 class MyDistributedSampler(DistributedSampler[T_co]):

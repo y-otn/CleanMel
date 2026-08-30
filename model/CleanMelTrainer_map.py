@@ -1,5 +1,6 @@
 
 from model.utils.base_cli import BaseCLI
+from model.io.stft import soxnorm
 
 import os
 import data_loader
@@ -45,6 +46,10 @@ class TrainModule(pl.LightningModule):
             'min_lr': 1e-4
         }),
         write_examples: int = 200,
+        # Inputs longer than this (in seconds) are split before inference.
+        # Pass a large value to disable splitting when the input fits in memory.
+        chunk_seconds: float = 20,
+
         exp_name: str = "exp",
         log_eps=1e-5,
         metrics: List[str] = ['SDR', 'SI_SDR', 'NB_PESQ', 'WB_PESQ', 'eSTOI'],
@@ -99,9 +104,9 @@ class TrainModule(pl.LightningModule):
     def safe_log(self, x):           
         return torch.log(torch.clip(x, min=self.log_eps))  
     
-    def forward(self, x: Tensor, y: Tensor, inference=False):
+    def forward(self, x: Tensor, y: Tensor, inference=False, x_norm=None):
         # STFT for noisy and clean waveform + normalization
-        X, X_norm = self.input_stft(x)
+        X, X_norm = self.input_stft(x, x_norm)
         Y = self.target_stft(y, X_norm)
         # Target Mel-spectrogram
         Y = self.safe_log(Y)
@@ -147,17 +152,21 @@ class TrainModule(pl.LightningModule):
         GS.on_test_epoch_end(self=self, results=self.results, cpu_metric_input=self.cpu_metric_input, exp_save_path=self.exp_save_path)
 
     def chunk_forward(self, x: Tensor, y: Tensor, chunk_len=20, overlap=5):
-        chunk_len = chunk_len * self.sample_rate
-        overlap = overlap * self.sample_rate
+        chunk_len = int(chunk_len * self.sample_rate)
+        overlap = int(overlap * self.sample_rate)
         chunk_Y, chunk_Y_hat = [], []
         start_pos = None
+        # Use a single normalization factor for the whole utterance. Taking one
+        # per chunk makes the concatenated log-mel discontinuous and leaves the
+        # X_norm handed to the vocoder undefined.
+        _, X_norm = soxnorm(x, -3)
         for st in tqdm(range(0, x.shape[-1], chunk_len - overlap)):
             ed = min(st + chunk_len, x.shape[-1])
             x_chunk = x[..., st:ed]
             y_chunk = y[..., st:ed]
-            Y_hat, Y = self.forward(x_chunk, y_chunk)
+            Y_hat, Y, _ = self.forward(x_chunk, y_chunk, x_norm=X_norm)
             if start_pos is None:
-                start_pos = int(overlap / self.stft.hop_length) + 1
+                start_pos = int(overlap / self.input_stft.stft.hop_length) + 1
                 chunk_Y_hat.append(Y_hat)
                 chunk_Y.append(Y)
             else:
@@ -165,7 +174,7 @@ class TrainModule(pl.LightningModule):
                 chunk_Y.append(Y[..., start_pos:])
         chunk_Y_hat = torch.cat(chunk_Y_hat, dim=-1)
         chunk_Y = torch.cat(chunk_Y, dim=-1)
-        return chunk_Y_hat, chunk_Y,
+        return chunk_Y_hat, chunk_Y, X_norm
 
     def test_step(self, batch, batch_idx):
         x, ys, paras = batch
@@ -244,8 +253,8 @@ class TrainModule(pl.LightningModule):
     def predict_step(self, batch, batch_idx):
         x, wavename = batch
         # Enhanced Mel-spectrogram + waveform
-        if (x.shape[1] / self.sample_rate) > 20 and not self.online:
-            Y_hat, _, X_norm = self.chunk_forward(x, x)
+        if (x.shape[1] / self.sample_rate) > self.chunk_seconds and not self.online:
+            Y_hat, _, X_norm = self.chunk_forward(x, x, chunk_len=self.chunk_seconds)
         else:
             Y_hat, _, X_norm = self.forward(x, x, inference=False)
         y_hat = self.vocos(Y_hat, X_norm).clamp(min=-1, max=1)
